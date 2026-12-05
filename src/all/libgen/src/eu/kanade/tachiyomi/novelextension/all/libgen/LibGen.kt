@@ -39,6 +39,7 @@ import org.jsoup.nodes.Document
 import uy.kohesive.injekt.Injekt
 import uy.kohesive.injekt.api.get
 import java.io.File
+import kotlin.math.abs
 import kotlin.time.Duration.Companion.seconds
 
 @Source
@@ -217,23 +218,29 @@ abstract class LibGen :
     }
 
     /**
-     * The LibGen file for [manga]: its url, or for a Z-Library book, a match by title. LibGen
-     * often has several EPUBs of a book, and the big ones are mostly pictures and fonts, so the
-     * smallest one by the right author downloads fastest.
+     * The LibGen file for [manga]: its url, or for a Z-Library book, a match by title and author.
+     * LibGen often has many EPUBs of a book. Full retail editions get uploaded again and again,
+     * while samples, excerpts and broken files are mostly one-offs, so this takes the size that
+     * most copies share (within 10%), and the smaller one of a tie since downloads are slow.
      */
     private suspend fun md5Of(manga: SManga): String {
         if (!manga.url.startsWith(FIND)) return manga.url
-        preferences.getString(manga.url, null)?.let { return it }
+        val key = MATCH_PREFIX + manga.url
+        preferences.getString(key, null)?.let { return it }
 
         val (title, author) = manga.url.removePrefix(FIND).split('\t')
         val results = searchResults(1, title, listOf("l", "f")).first
         val surname = author.split(' ', ',').lastOrNull { it.isNotBlank() }?.lowercase()
         val byAuthor = results.filter { surname != null && it.manga.author?.lowercase()?.contains(surname) == true }
         // Below this an EPUB is likely a sample or a broken upload
-        val match = (byAuthor.ifEmpty { results }).filter { it.bytes >= MIN_BOOK_BYTES }.minByOrNull { it.bytes }
+        val candidates = byAuthor.ifEmpty { results }.filter { it.bytes >= MIN_BOOK_BYTES }
+        val match = candidates.maxWithOrNull(
+            compareBy<SearchResult> { c -> candidates.count { abs(it.bytes - c.bytes) <= c.bytes / 10 } }
+                .thenByDescending { it.bytes },
+        )
             ?: results.firstOrNull()
             ?: throw Exception("LibGen has no EPUB of this book")
-        preferences.edit().putString(manga.url, match.manga.url).apply()
+        preferences.edit().putString(key, match.manga.url).apply()
         return match.manga.url
     }
 
@@ -379,6 +386,9 @@ abstract class LibGen :
         private const val HISTORY_SIZE = 10
         private const val RECOMMEND_FROM = 3
         private const val MIN_BOOK_BYTES = 100_000L
+
+        // Bumped when the matching rule changes, so books are matched again
+        private const val MATCH_PREFIX = "match2:"
 
         // Hosts from build.gradle.kts, for retrying when one mirror's database is overloaded
         private val MIRRORS = listOf("libgen.li", "libgen.gl", "libgen.vg", "libgen.bz")
