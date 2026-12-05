@@ -80,18 +80,21 @@ class BookDownloads(
             throw Exception("The download was cancelled")
         }
 
-        /** The book as far as it has arrived, or null until its OPF has. */
-        fun partialEpub(): Epub? = file(md5)?.let(::Epub) ?: try {
-            Epub(EpubSource { path -> if (path in arrived.value) runCatching { File(parts, path).readBytes() }.getOrNull() else null })
-        } catch (_: Exception) {
-            null
-        }
+        /** The zip entries unpacked so far. */
+        val arrivedFiles: Set<String> get() = arrived.value
+
+        /** The book as far as it has arrived (see [Epub.hasIndex]), or the whole file once it is in. */
+        fun partialEpub(): Epub = file(md5)?.let(::Epub)
+            ?: Epub(EpubSource { path -> if (path in arrived.value) runCatching { File(parts, path).readBytes() }.getOrNull() else null })
 
         /** Waits until [paths] have arrived, or returns false if the download ends first. */
         suspend fun awaitFiles(paths: Collection<String>): Boolean = awaitUntil { arrived.value.containsAll(paths) }
 
-        /** Waits until [partialEpub] can list chapters, or returns false if the download ends first. */
-        suspend fun awaitChapters(): Boolean = awaitUntil { partialEpub()?.use { true } ?: false }
+        /** Waits until some chapters can be listed, or returns false if the download ends first. */
+        suspend fun awaitChapters(): Boolean = awaitUntil {
+            arrived.value.any { it.substringAfterLast('.').lowercase() in setOf("xhtml", "html", "htm") } ||
+                partialEpub().use { it.hasIndex }
+        }
 
         private suspend fun awaitUntil(ready: () -> Boolean): Boolean {
             if (job.isCompleted) return false

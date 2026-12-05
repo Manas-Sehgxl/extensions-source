@@ -175,14 +175,19 @@ abstract class LibGen :
         val md5 = md5Of(manga)
         val cached = books.file(md5)
         val page = if (fetchDetails || (fetchChapters && cached == null)) bookPage(md5) else null
+        var download: BookDownloads.Download? = null
         val epub = when {
             cached != null -> Epub(cached)
             fetchChapters -> {
-                val download = books.start(md5, page!!.downloadLink())
+                download = books.start(md5, page!!.downloadLink())
                 withTimeoutOrNull(QUICK_DOWNLOAD) { download.await() }?.let(::Epub) ?: download.partialEpub()
             }
             else -> null
         }
+        val bookChapters = epub?.let {
+            // Without the OPF yet, list the chapter files that have arrived, in file-name order
+            if (it.hasIndex) it.chapters() else it.looseChapters(download?.arrivedFiles.orEmpty())
+        }.orEmpty()
 
         return epub.use {
             SMangaUpdate(
@@ -198,7 +203,7 @@ abstract class LibGen :
                 },
                 when {
                     !fetchChapters -> chapters
-                    epub != null -> epub.toChapters(md5)
+                    bookChapters.isNotEmpty() -> bookChapters.toSChapters(md5)
                     else -> listOf(
                         SChapter.create().apply {
                             url = "$md5/$DOWNLOADING"
@@ -295,7 +300,7 @@ abstract class LibGen :
 
     // ============================== Chapters ==============================
 
-    private fun Epub.toChapters(md5: String): List<SChapter> = chapters().mapIndexed { i, chapter ->
+    private fun List<EpubChapter>.toSChapters(md5: String): List<SChapter> = mapIndexed { i, chapter ->
         SChapter.create().apply {
             url = "$md5/${chapter.paths.first()}"
             name = chapter.title
@@ -322,7 +327,7 @@ abstract class LibGen :
         // whole file if the download finishes first.
         try {
             if (download.awaitFiles(listOf(path))) {
-                download.partialEpub()?.use { epub ->
+                download.partialEpub().use { epub ->
                     val chapter = epub.chapterAt(path)
                     if (download.awaitFiles(chapter.paths) && download.awaitFiles(epub.imagePaths(chapter.paths))) {
                         return epub.chapterHtml(chapter.paths)
@@ -337,7 +342,7 @@ abstract class LibGen :
         return Epub(download.await()).use { epub -> epub.chapterHtml(epub.chapterAt(path).paths) }
     }
 
-    private fun Epub.chapterAt(path: String) = chapters().firstOrNull { it.paths.first() == path } ?: EpubChapter("", listOf(path))
+    private fun Epub.chapterAt(path: String) = (if (hasIndex) chapters() else emptyList()).firstOrNull { it.paths.first() == path } ?: EpubChapter("", listOf(path))
 
     // There is no plain clickable Preference in the extension API, so these are switches that
     // run their action and refuse to turn on.

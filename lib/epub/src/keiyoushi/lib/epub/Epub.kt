@@ -25,7 +25,9 @@ fun interface EpubSource {
  *
  * Built from a [File], entries are pulled out of the zip on demand. Built from an [EpubSource],
  * it can also read a book that is still downloading: whatever needs a missing file either skips
- * it (titles, images) or throws (the OPF, a chapter's own text).
+ * it (titles, images, the metadata) or throws ([chapters] without the OPF, a chapter's own text).
+ * Zips put their entries in any order, so the OPF can arrive last; [hasIndex] says whether it is
+ * readable yet, and [looseChapters] lists chapters without it.
  *
  * ```kotlin
  * Epub(file).use { epub ->
@@ -43,19 +45,22 @@ class Epub(private val source: EpubSource, private val onClose: () -> Unit = {})
         zip::close,
     )
 
-    private val opfPath = xml("META-INF/container.xml")
-        .selectFirst("*|rootfile[full-path]")!!
-        .attr("full-path")
+    private val opfPath: String? by lazy {
+        source.read("META-INF/container.xml")?.let { xml(it).selectFirst("*|rootfile[full-path]")?.attr("full-path") }
+    }
 
-    private val opf = xml(opfPath)
+    private val opf: Document? by lazy { opfPath?.let { source.read(it) }?.let(::xml) }
 
-    private val manifest = opf.select("*|manifest > *|item").associateBy { it.attr("id") }
+    private val manifest by lazy { opf?.select("*|manifest > *|item")?.associateBy { it.attr("id") }.orEmpty() }
+
+    /** Whether the OPF (the file list and reading order) can be read, which [chapters] needs. */
+    val hasIndex: Boolean get() = opf != null
 
     /** The book's `dc:description`, usually HTML that was escaped into the OPF. */
-    val description: String? get() = opf.selectFirst("*|metadata > *|description")?.text()?.takeIf { it.isNotBlank() }
+    val description: String? get() = opf?.selectFirst("*|metadata > *|description")?.text()?.takeIf { it.isNotBlank() }
 
     /** The book's `dc:subject` entries, which publishers use for genres and tags. */
-    val subjects: List<String> get() = opf.select("*|metadata > *|subject").map { it.text().trim() }.filter { it.isNotEmpty() }
+    val subjects: List<String> get() = opf?.select("*|metadata > *|subject")?.map { it.text().trim() }?.filter { it.isNotEmpty() }.orEmpty()
 
     /**
      * Groups the spine into chapters. A spine file that the table of contents doesn't name is
@@ -66,6 +71,8 @@ class Epub(private val source: EpubSource, private val onClose: () -> Unit = {})
      * a chapter named after its first heading, or "Part N" when that file can't be read.
      */
     fun chapters(): List<EpubChapter> {
+        val opf = opf ?: throw Exception("EPUB has no readable OPF")
+        val opfPath = opfPath!!
         val spine = opf.select("*|spine > *|itemref")
             .filter { it.attr("linear") != "no" }
             .mapNotNull { manifest[it.attr("idref")]?.attr("href") }
@@ -88,6 +95,16 @@ class Epub(private val source: EpubSource, private val onClose: () -> Unit = {})
         }
         return chapters.map { (title, paths) -> EpubChapter(title, paths) }
     }
+
+    /**
+     * Chapters for a book whose OPF isn't readable yet: one per page file in [paths] (others are
+     * ignored), in file-name order with numbers compared by value, each named after its first
+     * heading. Publishers number their files in reading order, so this is usually close.
+     */
+    fun looseChapters(paths: Collection<String>): List<EpubChapter> = paths
+        .filter { it.substringAfterLast('.').lowercase() in PAGE_EXTENSIONS }
+        .sortedBy { path -> DIGITS.replace(path) { it.value.padStart(12, '0') } }
+        .mapIndexed { i, path -> EpubChapter(heading(path) ?: "Part ${i + 1}", listOf(path)) }
 
     /** The chapter's HTML, with its pictures inlined as `data:` URIs so the reader can show them. */
     fun chapterHtml(paths: List<String>): String = paths.joinToString("\n") { path ->
@@ -126,6 +143,8 @@ class Epub(private val source: EpubSource, private val onClose: () -> Unit = {})
             if (title.isNotBlank()) titles.putIfAbsent(resolve(base, href), title.trim())
         }
 
+        val opf = opf ?: return titles
+        val opfPath = opfPath!!
         val nav = manifest.values.firstOrNull { "nav" in it.attr("properties").split(' ') }
         if (nav != null) {
             val navPath = resolve(opfPath, nav.attr("href"))
@@ -142,7 +161,7 @@ class Epub(private val source: EpubSource, private val onClose: () -> Unit = {})
             ?: return titles
         val ncxPath = resolve(opfPath, ncx.attr("href"))
         val ncxBytes = source.read(ncxPath) ?: return titles
-        Jsoup.parse(ncxBytes.decodeToString(), "", Parser.xmlParser()).select("*|navPoint").forEach { point ->
+        xml(ncxBytes).select("*|navPoint").forEach { point ->
             val src = point.selectFirst("> *|content")?.attr("src") ?: return@forEach
             add(ncxPath, src, point.selectFirst("> *|navLabel")?.text().orEmpty())
         }
@@ -166,11 +185,14 @@ class Epub(private val source: EpubSource, private val onClose: () -> Unit = {})
 
     private fun page(path: String): Document = Jsoup.parse(read(path).decodeToString())
 
-    private fun xml(path: String): Document = Jsoup.parse(read(path).decodeToString(), "", Parser.xmlParser())
+    private fun xml(bytes: ByteArray): Document = Jsoup.parse(bytes.decodeToString(), "", Parser.xmlParser())
 
     override fun close() = onClose()
 
     private companion object {
+        val PAGE_EXTENSIONS = setOf("xhtml", "html", "htm")
+        val DIGITS = Regex("[0-9]+")
+
         /** Resolves an EPUB href (URL-encoded, relative to [from]) to a zip entry name. */
         fun resolve(from: String, href: String): String {
             val target = Uri.decode(href.substringBefore('#'))
