@@ -26,9 +26,11 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.JsonElement
 import okhttp3.CacheControl
+import okhttp3.CacheControl.Companion.FORCE_NETWORK
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.OkHttpClient
@@ -95,6 +97,13 @@ abstract class LibGen :
     override suspend fun getSearchMangaList(page: Int, query: String, filters: FilterList): MangasPage = search(page, query, filters.firstInstanceOrNull<TopicFilter>()?.topics ?: listOf("l", "f"))
 
     private suspend fun search(page: Int, query: String, topics: List<String>): MangasPage {
+        val (results, hasNextPage) = searchResults(page, query, topics)
+        return MangasPage(results.map { it.manga }, hasNextPage)
+    }
+
+    private class SearchResult(val manga: SManga, val bytes: Long)
+
+    private suspend fun searchResults(page: Int, query: String, topics: List<String>): Pair<List<SearchResult>, Boolean> {
         val url = "$baseUrl/index.php".toHttpUrl().newBuilder()
             .addQueryParameter("req", query.ifBlank { "fmode:last" })
             .apply { topics.forEach { addQueryParameter("topics[]", it) } }
@@ -104,7 +113,7 @@ abstract class LibGen :
             .addQueryParameter("curtab", "f")
             .addQueryParameter("page", page.toString())
             .build()
-        val doc = client.get(url, Fetch.DOCUMENT).asJsoup()
+        val doc = page(url)
         val table = doc.selectFirst("table#tablelibgen") ?: throw doc.siteError()
 
         // Columns with covers on: cover, title, authors, publisher, year, language, pages, size, extension, mirrors.
@@ -114,18 +123,31 @@ abstract class LibGen :
             if (cells.size < 10 || cells[8].text() != "epub") return@mapNotNull null
             val md5 = row.selectFirst("a[href*=ads.php?md5=]")?.attr("href")?.substringAfter("md5=") ?: return@mapNotNull null
             val title = cells[1].selectFirst("a[href^=edition.php]")?.ownText()?.trim()?.takeIf { it.isNotEmpty() } ?: return@mapNotNull null
-            SManga.create().apply {
+            val manga = SManga.create().apply {
                 this.url = md5
                 this.title = title
                 author = cells[2].text().trim(' ', ',', ';').takeIf { it.isNotEmpty() }
                 thumbnail_url = cells[0].selectFirst("img")?.absUrl("src")
             }
+            SearchResult(manga, parseSize(cells[7].text()))
         }
 
         // The page numbers are drawn by a script: new Paginator(id, totalPages, shown, currentPage, url)
         val pager = PAGINATOR.find(doc.select("script").joinToString { it.data() })
         val hasNextPage = pager != null && pager.groupValues[2].toInt() < pager.groupValues[1].toInt()
-        return MangasPage(books, hasNextPage)
+        return books to hasNextPage
+    }
+
+    // "514 kB", "9 MB"
+    private fun parseSize(text: String): Long {
+        val (number, unit) = text.trim().split(' ').let { it.first() to it.getOrElse(1) { "" } }
+        val factor = when (unit.lowercase()) {
+            "kb" -> 1_000L
+            "mb" -> 1_000_000L
+            "gb" -> 1_000_000_000L
+            else -> 1L
+        }
+        return ((number.toDoubleOrNull() ?: return Long.MAX_VALUE) * factor).toLong()
     }
 
     override fun getFilterList(data: JsonElement?) = FilterList(TopicFilter())
@@ -181,7 +203,7 @@ abstract class LibGen :
                         SChapter.create().apply {
                             url = "$md5/$DOWNLOADING"
                             name = "Downloading book, pull down to refresh in a moment"
-                            chapter_number = 0f
+                            chapter_number = -1f
                         },
                     )
                 },
@@ -189,19 +211,25 @@ abstract class LibGen :
         }
     }
 
-    /** The LibGen file for [manga]: its url, or for a Z-Library book, the best EPUB match by title. */
+    /**
+     * The LibGen file for [manga]: its url, or for a Z-Library book, a match by title. LibGen
+     * often has several EPUBs of a book, and the big ones are mostly pictures and fonts, so the
+     * smallest one by the right author downloads fastest.
+     */
     private suspend fun md5Of(manga: SManga): String {
         if (!manga.url.startsWith(FIND)) return manga.url
         preferences.getString(manga.url, null)?.let { return it }
 
         val (title, author) = manga.url.removePrefix(FIND).split('\t')
-        val results = search(1, title, listOf("l", "f")).mangas
+        val results = searchResults(1, title, listOf("l", "f")).first
         val surname = author.split(' ', ',').lastOrNull { it.isNotBlank() }?.lowercase()
-        val match = results.firstOrNull { surname != null && it.author?.lowercase()?.contains(surname) == true }
+        val byAuthor = results.filter { surname != null && it.manga.author?.lowercase()?.contains(surname) == true }
+        // Below this an EPUB is likely a sample or a broken upload
+        val match = (byAuthor.ifEmpty { results }).filter { it.bytes >= MIN_BOOK_BYTES }.minByOrNull { it.bytes }
             ?: results.firstOrNull()
             ?: throw Exception("LibGen has no EPUB of this book")
-        preferences.edit().putString(manga.url, match.url).apply()
-        return match.url
+        preferences.edit().putString(manga.url, match.manga.url).apply()
+        return match.manga.url
     }
 
     private fun history(): List<String> = preferences.getString(PREF_HISTORY, "")!!.lines().filter { it.isNotBlank() }
@@ -211,7 +239,26 @@ abstract class LibGen :
         preferences.edit().putString(PREF_HISTORY, history.joinToString("\n")).apply()
     }
 
-    private suspend fun bookPage(md5: String): Document = client.get("$baseUrl/ads.php?md5=$md5", Fetch.DOCUMENT, CacheControl.FORCE_NETWORK).asJsoup()
+    private suspend fun bookPage(md5: String): Document = page("$baseUrl/ads.php?md5=$md5".toHttpUrl(), FORCE_NETWORK)
+
+    /**
+     * Fetches a LibGen page. When LibGen's database is out of connections (a 500, or an error in
+     * the page, often for under a minute), it tries the other mirrors after a short pause.
+     */
+    private suspend fun page(url: HttpUrl, cacheControl: CacheControl = CacheControl.Builder().build()): Document {
+        val hosts = (listOf(url.host) + MIRRORS).distinct()
+        hosts.forEachIndexed { attempt, host ->
+            if (attempt > 0) delay(attempt.seconds)
+            val response = client.get(url.newBuilder().host(host).build(), Fetch.DOCUMENT, cacheControl, ensureSuccess = false)
+            if (response.code >= 500) {
+                response.close()
+                return@forEachIndexed
+            }
+            val doc = response.asJsoup()
+            if (!doc.text().contains("max_user_connections")) return doc
+        }
+        throw Exception("LibGen's database is overloaded right now. Try again in a minute.")
+    }
 
     // The book info is one cell of "Label: value" lines separated by <br>.
     private fun Document.toSManga(md5: String, epub: Epub?): SManga {
@@ -223,7 +270,7 @@ abstract class LibGen :
         return SManga.create().apply {
             url = md5
             title = fields["Title"].orEmpty().ifEmpty { "Untitled" }
-            author = fields["Author(s)"]?.takeIf { it.isNotEmpty() }
+            author = fields["Author(s)"]?.trim(' ', ',', ';')?.takeIf { it.isNotEmpty() }
             thumbnail_url = selectFirst("img[src*=covers/]")?.absUrl("src")
             genre = epub?.subjects?.joinToString()
             status = SManga.COMPLETED
@@ -326,6 +373,10 @@ abstract class LibGen :
         private const val PREF_HISTORY = "history"
         private const val HISTORY_SIZE = 10
         private const val RECOMMEND_FROM = 3
+        private const val MIN_BOOK_BYTES = 100_000L
+
+        // Hosts from build.gradle.kts, for retrying when one mirror's database is overloaded
+        private val MIRRORS = listOf("libgen.li", "libgen.gl", "libgen.vg", "libgen.bz")
         private val NO_STORE = CacheControl.Builder().noStore().build()
     }
 }
