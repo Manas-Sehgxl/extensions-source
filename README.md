@@ -7,10 +7,10 @@
 >   book is still downloading, and Popular suggests books similar to what you opened, using Z-Library's lists.
 > - [`lib/epub`](lib/epub): the EPUB reader it uses.
 >
-> Build one with `./gradlew :src:all:libgen:assembleDebug` (JDK 17+ and the Android SDK). The APK ends
+> Build it with `./gradlew :src:all:libgen:assembleDebug` (JDK 17+ and the Android SDK). The APK ends
 > up in `src/all/libgen/build/outputs/apk/debug/`. Tsundoku asks you to trust it after every update.
 >
-> These are not NovelSourcery's extensions, so please don't report problems with them upstream.
+> It is not one of NovelSourcery's extensions, so please don't report problems with it upstream.
 
 ### Please give the repo a :star:
 
