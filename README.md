@@ -1,13 +1,11 @@
 # NovelSourcery Extensions
 
-> **About this fork:** it adds two whole-book sources for [Tsundoku](https://github.com/tsundoku-otaku/tsundoku).
-> Both download a book's EPUB and split it into chapters on the phone.
+> **About this fork:** it adds a whole-book source for [Tsundoku](https://github.com/tsundoku-otaku/tsundoku),
+> which downloads a book's EPUB and splits it into chapters on the phone.
 >
 > - [`src/all/libgen`](src/all/libgen): Library Genesis. No account. The chapter list shows up while the
 >   book is still downloading, and Popular suggests books similar to what you opened, using Z-Library's lists.
-> - [`src/all/zlibrary`](src/all/zlibrary): Z-Library, through its app API. Browsing needs no account;
->   downloading needs one and counts against its daily limit.
-> - [`lib/epub`](lib/epub): the EPUB reader both of them use.
+> - [`lib/epub`](lib/epub): the EPUB reader it uses.
 >
 > Build one with `./gradlew :src:all:libgen:assembleDebug` (JDK 17+ and the Android SDK). The APK ends
 > up in `src/all/libgen/build/outputs/apk/debug/`. Tsundoku asks you to trust it after every update.
